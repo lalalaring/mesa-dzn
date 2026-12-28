@@ -35,6 +35,7 @@
 
 #include "util/u_debug.h"
 #include "util/disk_cache.h"
+#include "util/hex.h"
 #include "util/macros.h"
 #include "util/mesa-blake3.h"
 #include "util/u_dl.h"
@@ -50,6 +51,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <c99_alloca.h>
 
 #ifdef _WIN32
@@ -233,6 +235,7 @@ dzn_physical_device_destroy(struct vk_physical_device *physical)
 
    dzn_physical_device_release(pdev);
    dzn_wsi_finish(pdev);
+   disk_cache_destroy(pdev->pso_cache);
    vk_physical_device_finish(&pdev->vk);
    vk_free(&instance->vk.alloc, pdev);
 }
@@ -1200,6 +1203,26 @@ dzn_physical_device_create(struct vk_instance *instance,
    dzn_physical_device_init_memory(pdev);
    dzn_physical_device_init_uuids(pdev);
 
+   /* The D3D12 driver's compiled pipeline states on disk (dzn_pipeline_create_pso): their compiles are most of a
+    * first draw's cost (the Intel driver's compiler took seconds per boot under WSL, where nothing else keeps
+    * them). Keyed by the pipeline cache UUID (this build and the D3D12 caps it lowers for) and the device UUID; a
+    * driver update makes D3D12 refuse the stale blobs, which are then compiled and stored again.
+    *
+    * Not vk.disk_cache: with it, vk_pipeline_cache keeps NIR and DXIL on disk too, and a pipeline whose shaders
+    * come from there reaches D3D12 with other DXIL bytes (and input layout) than one compiled from SPIR-V, so its
+    * key differed between a process that compiled and one that loaded: half of a first run's pipelines were
+    * compiled again by the second. NIR and DXIL stay in memory, as before, and are cheap next to the driver.
+    */
+   char cache_id[VK_UUID_SIZE * 4 + 1];
+   mesa_bytes_to_hex(cache_id, pdev->pipeline_cache_uuid, VK_UUID_SIZE);
+   mesa_bytes_to_hex(cache_id + VK_UUID_SIZE * 2, pdev->device_uuid, VK_UUID_SIZE);
+   /* NVIDIA's D3D12 driver under WSL 2 (libnvwgf2umx.so) aborts in ID3D12PipelineState::GetCachedBlob with a
+    * double free on the first pipeline it is asked for, so the cache is off there unless DZN_PSO_CACHE=1 asks for
+    * it; DZN_PSO_CACHE=0 turns it off on any GPU.
+    */
+   bool pso_cache = debug_get_bool_option("DZN_PSO_CACHE", pdev->desc.vendor_id != 0x10de);
+   pdev->pso_cache = pso_cache ? disk_cache_create("dzn", cache_id, 0) : NULL;
+
    if (dzn_instance->debug_flags & DZN_DEBUG_MULTIVIEW)
       pdev->options3.ViewInstancingTier = D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
 
@@ -2131,6 +2154,14 @@ dzn_queue_sync_signal(struct dzn_queue *queue, const struct vk_sync_signal *sign
    return VK_SUCCESS;
 }
 
+static double
+dzn_queue_timing_now_ms(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+}
+
 static VkResult
 dzn_queue_submit(struct vk_queue *q,
                  struct vk_queue_submit *info)
@@ -2138,12 +2169,17 @@ dzn_queue_submit(struct vk_queue *q,
    struct dzn_queue *queue = container_of(q, struct dzn_queue, vk);
    struct dzn_device *device = container_of(q->base.device, struct dzn_device, vk);
    VkResult result = VK_SUCCESS;
+   const bool q_timing = getenv("YYL_DZN_TIMING") != NULL;
+   double q_t0 = q_timing ? dzn_queue_timing_now_ms() : 0.0;
+   double q_waits = 0.0, q_exec = 0.0;
 
    for (uint32_t i = 0; i < info->wait_count; i++) {
       result = dzn_queue_sync_wait(queue, &info->waits[i]);
       if (result != VK_SUCCESS)
          return result;
    }
+   if (q_timing)
+      q_waits = dzn_queue_timing_now_ms() - q_t0;
 
    ID3D12CommandList **cmdlists = alloca(info->command_buffer_count * sizeof(ID3D12CommandList*));
 
@@ -2167,7 +2203,10 @@ dzn_queue_submit(struct vk_queue *q,
       }
    }
 
+   double q_e0 = q_timing ? dzn_queue_timing_now_ms() : 0.0;
    ID3D12CommandQueue_ExecuteCommandLists(queue->cmdqueue, info->command_buffer_count, cmdlists);
+   if (q_timing)
+      q_exec = dzn_queue_timing_now_ms() - q_e0;
 
    for (uint32_t i = 0; i < info->command_buffer_count; i++) {
       struct dzn_cmd_buffer* cmd_buffer =
@@ -2202,7 +2241,14 @@ dzn_queue_submit(struct vk_queue *q,
    /* D3D12 CommandQueue Wait/Signal may still return S_OK on a removed
     * device, so query device status explicitly after submitting.
     */
-   return vk_device_check_status(&device->vk);
+   result = vk_device_check_status(&device->vk);
+   if (q_timing) {
+      double q_total = dzn_queue_timing_now_ms() - q_t0;
+      fprintf(stderr, "[dzn-queue] t=%.3f waits=%.2fms exec=%.2fms rest=%.2fms total=%.2fms cmds=%u sigs=%u\n",
+              dzn_queue_timing_now_ms() / 1000.0, q_waits, q_exec, q_total - q_waits - q_exec,
+              q_total, info->command_buffer_count, info->signal_count);
+   }
+   return result;
 }
 
 static void
@@ -2312,7 +2358,6 @@ dzn_device_destroy(struct dzn_device *device, const VkAllocationCallbacks *pAllo
    struct dzn_instance *instance =
       container_of(device->vk.physical->instance, struct dzn_instance, vk);
 
-   dzn_device_pipeline_library_save(device);
 
    vk_foreach_queue_safe(q, &device->vk) {
       struct dzn_queue *queue = container_of(q, struct dzn_queue, vk);
@@ -2479,13 +2524,11 @@ dzn_device_create(struct dzn_physical_device *pdev,
    mtx_init(&device->pso_defer_lock, mtx_plain);
    device->deferred_pso_releases = UTIL_DYNARRAY_INIT;
    mtx_init(&device->pso_cache_lock, mtx_plain);
-   mtx_init(&device->pipeline_library_lock, mtx_plain);
 
    device->dev = pdev->dev;
 
    ID3D12Device1_AddRef(device->dev);
 
-   dzn_device_pipeline_library_init(device);
 
    if (pdev->dev10) {
       device->dev10 = pdev->dev10;
@@ -2530,6 +2573,19 @@ dzn_device_create(struct dzn_physical_device *pdev,
    }
 
    IUnknown_QueryInterface(device->dev, &IID_ID3D12DeviceConfiguration, (void **)&device->dev_config);
+
+   /* The Intel driver first compiles a pipeline quickly and optimizes it later, on threads of its own. The blob kept
+    * in the disk cache (dzn_pipeline_create_pso) is the quick one, so every process that loaded it had it optimized
+    * again: 38 s of CPU time in each boot of an iPhone simulator with five apps opened, most of what x86sim's Metal
+    * helper used. Without background work the driver compiles once, and that is what is kept. D3D12 documents this
+    * mode as one for developer mode; under WSL it is accepted without it, and a refusal changes nothing.
+    */
+   ID3D12Device6 *dev6;
+   if (pdev->pso_cache && SUCCEEDED(ID3D12Device1_QueryInterface(device->dev, &IID_ID3D12Device6, (void **)&dev6))) {
+      (void)ID3D12Device6_SetBackgroundProcessingMode(dev6, D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                                                      D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS, NULL, NULL);
+      ID3D12Device6_Release(dev6);
+   }
 
    result = dzn_meta_init(device);
    if (result != VK_SUCCESS) {
@@ -2643,9 +2699,23 @@ ID3D12RootSignature *
 dzn_device_create_root_sig(struct dzn_device *device,
                            const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc)
 {
+   return dzn_device_create_root_sig_hashed(device, desc, NULL);
+}
+
+/* As dzn_device_create_root_sig, also writing the BLAKE3 of the serialized root signature to sig_hash (if not
+ * NULL): what identifies it to the pipeline cache across processes.
+ */
+ID3D12RootSignature *
+dzn_device_create_root_sig_hashed(struct dzn_device *device,
+                                  const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,
+                                  uint8_t *sig_hash)
+{
    ID3DBlob *sig = serialize_root_sig(device, desc);
    if (!sig)
       return NULL;
+
+   if (sig_hash)
+      _mesa_blake3_compute(ID3D10Blob_GetBufferPointer(sig), ID3D10Blob_GetBufferSize(sig), sig_hash);
 
    ID3D12RootSignature *root_sig = NULL;
    ID3D12Device1_CreateRootSignature(device->dev, 0,
