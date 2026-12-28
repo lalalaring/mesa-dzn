@@ -17,6 +17,7 @@ Mesa `dzn`（Dozen，Vulkan-on-D3D12）在 WSL2 + Intel Arc B390 上运行 UE5 �
 
 - 补丁：`patch/dzn-yyl-workarounds.patch`（相对上面的原始快照，`patch -p1` 或 `git apply`）
 - 修改后的完整文件：`src/microsoft/vulkan/`
+- 原始未修改文件：`base/src/microsoft/vulkan/`（同一快照，可用于三方合并）；`base/VERSION` 为快照版本号
 - 配套 Vulkan 层（非 Mesa 补丁）：`vk_layer/`
 
 ## 改动内容
