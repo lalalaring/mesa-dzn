@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_YYYL_BYPASS",
+    "type": "GLOBAL",
+    "library_path": "/home/lalalaring/vk_layer/libyyl_layer.so",
+    "api_version": "1.3.275",
+    "implementation_version": "0.1",
+    "description": "YYYL WSL dozen bypass layer"
+  }
+}

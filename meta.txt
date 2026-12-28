@@ -1,0 +1,12 @@
+base_version=27.0.0-devel
+base_tar=mesa-main.tar.gz
+base_tar_sha256=b071fa86221f876e38346baa3cdc9a05c4f513923dd33d5914d137ed1ff9daef
+diff_total=+528/-21
+patch_file=src/microsoft/vulkan/dzn_cmd_buffer.c
+patched_sha256=3d700782bf53d69d1a4dfd4172069fcf6c9b289db828c32dfa5be674c0c71500  dzn_cmd_buffer.c
+patch_file=src/microsoft/vulkan/dzn_device.c
+patched_sha256=72f9908e0585c3d4445966125c3c6ac4c281280c0bfb14c214fc9a99e3fdb924  dzn_device.c
+patch_file=src/microsoft/vulkan/dzn_pipeline.c
+patched_sha256=961d5fd393c3ce513d2d54f6ce5b0fd3cf43103f6f3dd9c58b9c41b87e770a1e  dzn_pipeline.c
+patch_file=src/microsoft/vulkan/dzn_private.h
+patched_sha256=37f8cb9b322ab9342a2e62ed8b280a00dd7da4904fe64bfb185381fae3baadc2  dzn_private.h
