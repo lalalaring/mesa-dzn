@@ -1,4 +1,4 @@
-# Mesa dzn backup (WSL2 + Intel Arc / UE5 YYYL workarounds)
+# Mesa dzn backup (WSL2 + Intel Arc / UE5 workarounds)
 
 Mesa `dzn`（Dozen，Vulkan-on-D3D12）在 WSL2 + Intel Arc B390 上运行 UE5 游戏时的本地修复与实验记录备份。
 
